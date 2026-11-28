@@ -92,7 +92,7 @@ export function buildSampleReceipts(today: Date = new Date(), days = 120): Draft
       const litres = round2(38 + rand() * 12);
       const price = 2.58;
       const total = round2(litres * price);
-      receipts.push(base(date, 'ENOC', [{ name: 'Special 95 Petrol', category: 'Fuel & Transport', quantity: litres, unit: 'L', unit_price: price, total_price: total }], total, vatFromInclusive(total, 5), '08:15'));
+      receipts.push(base(date, 'ENOC', [{ name: 'Special 95 Petrol', category: 'Fuel & Transport', quantity: litres, unit: 'L', unit_price: price, total_price: total }], total, vatFromInclusive(total, 5), `0${7 + Math.floor(rand() * 2)}:${String(Math.floor(rand() * 60)).padStart(2, '0')}`));
     }
     // Eating out on some weekends.
     const dow = new Date(`${date}T12:00:00`).getDay();
@@ -101,7 +101,7 @@ export function buildSampleReceipts(today: Date = new Date(), days = 120): Draft
         { name: 'Chicken Shawarma Plate', category: 'Dining Out', quantity: 2, unit: null, unit_price: 24, total_price: 48 },
         { name: 'Fresh Orange Juice', category: 'Dining Out', quantity: 2, unit: null, unit_price: 12, total_price: 24 },
       ];
-      receipts.push(base(date, 'Al Mallah Cafeteria', items, 72, vatFromInclusive(72, 5), '20:40'));
+      receipts.push(base(date, 'Al Mallah Cafeteria', items, 72, vatFromInclusive(72, 5), `${19 + Math.floor(rand() * 3)}:${String(Math.floor(rand() * 60)).padStart(2, '0')}`));
     }
   }
   return receipts;

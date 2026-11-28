@@ -21,6 +21,7 @@ export function AddButton() {
   const options: { icon: IconName; title: string; sub: string; onPress: () => void }[] = [
     { icon: 'scan', title: 'Scan receipt', sub: 'Camera finds and cleans the receipt for you', onPress: () => go(() => router.push({ pathname: '/scan', params: { start: 'scan' } })) },
     { icon: 'clipboard-outline', title: 'Paste receipt', sub: 'From Google Lens or your AI app', onPress: () => go(() => router.push('/paste')) },
+    { icon: 'mic-outline', title: 'Read it aloud', sub: 'Say the items and prices, TillTrack writes them', onPress: () => go(() => router.push('/voice')) },
     { icon: 'create-outline', title: 'Type it in', sub: 'Quick entry with your usual items', onPress: () => go(() => startManual(db)) },
     { icon: 'images-outline', title: 'From a photo', sub: 'Pick a receipt photo from your gallery', onPress: () => go(() => router.push('/scan')) },
   ];

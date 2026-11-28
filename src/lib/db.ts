@@ -18,6 +18,9 @@ export interface Receipt {
   note: string | null;
   source: 'scan' | 'manual';
   vat_included: number;
+  receipt_no: string | null;
+  method: string | null;
+  deleted_at: string | null;
   created_at: string;
 }
 
@@ -61,8 +64,14 @@ export interface DraftReceipt {
   source: 'scan' | 'manual';
   /** true when item prices already include VAT (normal in UAE shops); the VAT amount is then for information only. */
   vat_included?: boolean;
+  /** Receipt / invoice number printed on the receipt, used to spot duplicates. */
+  receipt_no?: string | null;
+  /** How it was added: scan, paste, ai-app, voice or manual. */
+  method?: AddMethod;
   items: DraftItem[];
 }
+
+export type AddMethod = 'scan' | 'paste' | 'ai-app' | 'voice' | 'manual';
 
 async function addColumn(db: SQLiteDatabase, table: string, column: string, ddl: string) {
   const cols = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
@@ -112,6 +121,21 @@ export async function migrate(db: SQLiteDatabase) {
       items INTEGER NOT NULL DEFAULT 0,
       message TEXT
     );
+    CREATE TABLE IF NOT EXISTS activity (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL DEFAULT (datetime('now')),
+      action TEXT NOT NULL,
+      receipt_id INTEGER,
+      store TEXT,
+      total REAL,
+      items INTEGER,
+      detail TEXT
+    );
+    CREATE TABLE IF NOT EXISTS dup_ignore (
+      a INTEGER NOT NULL,
+      b INTEGER NOT NULL,
+      PRIMARY KEY (a, b)
+    );
     CREATE TABLE IF NOT EXISTS item_types (
       item_key TEXT PRIMARY KEY,
       type TEXT NOT NULL
@@ -124,6 +148,12 @@ export async function migrate(db: SQLiteDatabase) {
   // Added in build 3
   await addColumn(db, 'items', 'pieces', 'pieces REAL');
   await addColumn(db, 'receipts', 'vat_included', 'vat_included INTEGER NOT NULL DEFAULT 1');
+  // Added in build 5
+  await addColumn(db, 'receipts', 'receipt_no', 'receipt_no TEXT');
+  await addColumn(db, 'receipts', 'method', 'method TEXT');
+  await addColumn(db, 'receipts', 'deleted_at', 'deleted_at TEXT');
+  // Recently deleted receipts are kept for 30 days, then removed for good.
+  await db.runAsync(`DELETE FROM receipts WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now', '-30 days')`);
 }
 
 // ---------- receipts ----------
@@ -144,19 +174,20 @@ export async function saveReceipt(db: SQLiteDatabase, draft: DraftReceipt, exist
       draft.image_uri,
       draft.note,
       draft.vat_included === false ? 0 : 1,
+      draft.receipt_no?.trim() || null,
     ];
     if (existingId) {
       await db.runAsync(
         `UPDATE receipts SET store=?, date=?, time=?, subtotal=?, tax=?, discount=?, total=?, currency=?,
-         payment_method=?, image_uri=?, note=?, vat_included=? WHERE id=?`,
+         payment_method=?, image_uri=?, note=?, vat_included=?, receipt_no=? WHERE id=?`,
         [...vals, existingId],
       );
       await db.runAsync('DELETE FROM items WHERE receipt_id=?', [existingId]);
     } else {
       const res = await db.runAsync(
         `INSERT INTO receipts (store, date, time, subtotal, tax, discount, total, currency, payment_method,
-         image_uri, note, vat_included, source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [...vals, draft.source],
+         image_uri, note, vat_included, receipt_no, source, method) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [...vals, draft.source, draft.method ?? (draft.source === 'manual' ? 'manual' : 'scan')],
       );
       id = res.lastInsertRowId;
     }
@@ -170,11 +201,97 @@ export async function saveReceipt(db: SQLiteDatabase, draft: DraftReceipt, exist
       );
     }
   });
+  if (draft.note !== 'Sample data') {
+    const action = existingId ? 'edited' : METHOD_ACTION[draft.method ?? (draft.source === 'manual' ? 'manual' : 'scan')];
+    await logActivity(db, action, id, draft);
+  }
   return id;
 }
 
-export async function deleteReceipt(db: SQLiteDatabase, id: number) {
+const METHOD_ACTION: Record<AddMethod, string> = {
+  scan: 'scanned',
+  paste: 'pasted',
+  'ai-app': 'imported',
+  voice: 'voice',
+  manual: 'typed',
+};
+
+// ---------- history ----------
+
+export interface ActivityEntry {
+  id: number;
+  at: string;
+  action: string;
+  receipt_id: number | null;
+  store: string | null;
+  total: number | null;
+  items: number | null;
+  detail: string | null;
+}
+
+export async function logActivity(
+  db: SQLiteDatabase,
+  action: string,
+  receiptId: number | null,
+  r: { store?: string | null; total?: number | null; items?: unknown[] | number | null; date?: string },
+  detail?: string | null,
+) {
+  const n = Array.isArray(r.items) ? r.items.length : (r.items ?? null);
+  await db
+    .runAsync('INSERT INTO activity (action, receipt_id, store, total, items, detail) VALUES (?,?,?,?,?,?)', [
+      action,
+      receiptId,
+      r.store ?? null,
+      r.total ?? null,
+      n,
+      detail ?? (r.date ? `for ${shortDay(r.date)}` : null),
+    ])
+    .catch(() => {});
+}
+
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function shortDay(iso: string) {
+  const [, m, d] = iso.split('-').map(Number);
+  return `${d} ${MON[(m || 1) - 1]}`;
+}
+
+export async function listActivity(db: SQLiteDatabase, limit = 200) {
+  return db.getAllAsync<ActivityEntry & { deleted_at: string | null; exists_: number }>(
+    `SELECT a.*, r.deleted_at, CASE WHEN r.id IS NULL THEN 0 ELSE 1 END AS exists_
+     FROM activity a LEFT JOIN receipts r ON r.id = a.receipt_id
+     ORDER BY a.id DESC LIMIT ?`,
+    [limit],
+  );
+}
+
+export async function listDeleted(db: SQLiteDatabase) {
+  return db.getAllAsync<Receipt & { item_count: number }>(
+    `SELECT r.*, (SELECT COUNT(*) FROM items i WHERE i.receipt_id=r.id) AS item_count
+     FROM receipts r WHERE r.deleted_at IS NOT NULL ORDER BY r.deleted_at DESC`,
+  );
+}
+
+export async function restoreReceipt(db: SQLiteDatabase, id: number) {
+  await db.runAsync('UPDATE receipts SET deleted_at = NULL WHERE id = ?', [id]);
+  const r = await db.getFirstAsync<Receipt>('SELECT * FROM receipts WHERE id=?', [id]);
+  if (r) await logActivity(db, 'restored', id, { store: r.store, total: r.total, date: r.date });
+}
+
+/** Removes a receipt for good (used for "Delete forever"); returns its photo so it can be removed too. */
+export async function purgeReceipt(db: SQLiteDatabase, id: number): Promise<string | null> {
+  const r = await db.getFirstAsync<Receipt>('SELECT * FROM receipts WHERE id=?', [id]);
   await db.runAsync('DELETE FROM receipts WHERE id=?', [id]);
+  return r?.image_uri ?? null;
+}
+
+/** Moves a receipt to Recently deleted (kept 30 days, can be restored). */
+export async function deleteReceipt(db: SQLiteDatabase, id: number, reason = 'deleted') {
+  const r = await db.getFirstAsync<Receipt>('SELECT * FROM receipts WHERE id=?', [id]);
+  await db.runAsync(`UPDATE receipts SET deleted_at = datetime('now') WHERE id=?`, [id]);
+  if (r) {
+    const n = await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) AS n FROM items WHERE receipt_id=?', [id]);
+    await logActivity(db, reason, id, { store: r.store, total: r.total, items: n?.n ?? null, date: r.date });
+  }
 }
 
 export async function getReceipt(db: SQLiteDatabase, id: number) {
@@ -187,29 +304,53 @@ export async function getReceipt(db: SQLiteDatabase, id: number) {
 export async function listReceipts(db: SQLiteDatabase) {
   return db.getAllAsync<Receipt & { item_count: number }>(
     `SELECT r.*, (SELECT COUNT(*) FROM items i WHERE i.receipt_id=r.id) AS item_count
-     FROM receipts r ORDER BY r.date DESC, r.id DESC`,
+     FROM receipts r WHERE r.deleted_at IS NULL ORDER BY r.date DESC, r.id DESC`,
   );
 }
 
-/** Look for a receipt that is probably the same one scanned twice. */
-export async function findDuplicate(db: SQLiteDatabase, draft: DraftReceipt) {
-  return db.getFirstAsync<Receipt>(
-    `SELECT * FROM receipts WHERE date=? AND ABS(total-?) < 0.01 AND IFNULL(LOWER(store),'')=IFNULL(LOWER(?),'') LIMIT 1`,
-    [draft.date, draft.total, draft.store?.trim() || null],
+/** Saved receipts within a few days of a date, with their items, for the duplicate check. */
+export async function receiptsNear(db: SQLiteDatabase, date: string, days = 2, excludeId?: number) {
+  const rs = await db.getAllAsync<Receipt>(
+    `SELECT * FROM receipts WHERE deleted_at IS NULL AND id <> ? AND date BETWEEN date(?, ?) AND date(?, ?)`,
+    [excludeId ?? -1, date, `-${days} days`, date, `+${days} days`],
   );
+  return attachItems(db, rs);
+}
+
+/** Every saved receipt with its items (for "Find duplicates" and backups). */
+export async function allReceiptsWithItems(db: SQLiteDatabase) {
+  const rs = await db.getAllAsync<Receipt>('SELECT * FROM receipts WHERE deleted_at IS NULL ORDER BY date, id');
+  return attachItems(db, rs);
+}
+
+async function attachItems(db: SQLiteDatabase, rs: Receipt[]) {
+  if (!rs.length) return [];
+  const items = await db.getAllAsync<ReceiptItem>(`SELECT * FROM items WHERE receipt_id IN (${rs.map(() => '?').join(',')}) ORDER BY id`, rs.map((r) => r.id));
+  const by = new Map<number, ReceiptItem[]>();
+  for (const it of items) by.set(it.receipt_id, [...(by.get(it.receipt_id) ?? []), it]);
+  return rs.map((r) => ({ ...r, items: by.get(r.id) ?? [] }));
+}
+
+export async function ignoredPairs(db: SQLiteDatabase): Promise<Set<string>> {
+  const rows = await db.getAllAsync<{ a: number; b: number }>('SELECT a, b FROM dup_ignore');
+  return new Set(rows.map((r) => `${r.a}-${r.b}`));
+}
+
+export async function ignorePair(db: SQLiteDatabase, a: number, b: number) {
+  await db.runAsync('INSERT OR IGNORE INTO dup_ignore (a, b) VALUES (?, ?)', [Math.min(a, b), Math.max(a, b)]);
 }
 
 // ---------- rows for statistics ----------
 
 export async function allReceiptRows(db: SQLiteDatabase): Promise<ReceiptRow[]> {
-  return db.getAllAsync<ReceiptRow>('SELECT id, store, date, total, tax, vat_included FROM receipts');
+  return db.getAllAsync<ReceiptRow>('SELECT id, store, date, total, tax, vat_included FROM receipts WHERE deleted_at IS NULL');
 }
 
 export async function allItemRows(db: SQLiteDatabase): Promise<ItemRow[]> {
   return db.getAllAsync<ItemRow>(
     `SELECT i.id, i.receipt_id, i.name, i.item_key, i.category, i.quantity, i.unit, i.unit_price, i.total_price,
             r.date, r.store
-     FROM items i JOIN receipts r ON r.id = i.receipt_id`,
+     FROM items i JOIN receipts r ON r.id = i.receipt_id WHERE r.deleted_at IS NULL`,
   );
 }
 
@@ -224,7 +365,7 @@ export async function setItemKeyCategory(db: SQLiteDatabase, key: string, catego
 }
 
 export async function clearAll(db: SQLiteDatabase) {
-  await db.execAsync('DELETE FROM items; DELETE FROM receipts;');
+  await db.execAsync('DELETE FROM items; DELETE FROM receipts; DELETE FROM activity; DELETE FROM dup_ignore;');
 }
 
 // ---------- CSV ----------
@@ -239,7 +380,7 @@ export async function exportCsv(db: SQLiteDatabase): Promise<string> {
   const rows = await db.getAllAsync<Record<string, unknown>>(
     `SELECT r.date, r.time, r.store, i.name AS item, i.category, i.quantity, i.unit, i.pieces, i.unit_price, i.total_price,
             r.total AS receipt_total, r.tax AS receipt_vat, r.vat_included, r.currency, r.payment_method, r.id AS receipt_id
-     FROM items i JOIN receipts r ON r.id=i.receipt_id ORDER BY r.date, r.id, i.id`,
+     FROM items i JOIN receipts r ON r.id=i.receipt_id WHERE r.deleted_at IS NULL ORDER BY r.date, r.id, i.id`,
   );
   const header = [
     'date', 'time', 'store', 'item', 'category', 'quantity', 'unit', 'pieces', 'unit_price', 'total_price',
@@ -259,7 +400,7 @@ export async function removeSampleData(db: SQLiteDatabase, note: string) {
 }
 
 export async function countSampleReceipts(db: SQLiteDatabase, note: string) {
-  const r = await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) AS n FROM receipts WHERE note = ?', [note]);
+  const r = await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) AS n FROM receipts WHERE note = ? AND deleted_at IS NULL', [note]);
   return r?.n ?? 0;
 }
 
@@ -303,9 +444,9 @@ export async function knownItems(db: SQLiteDatabase): Promise<KnownItem[]> {
             COALESCE(i.unit_price, CASE WHEN i.quantity > 0 THEN i.total_price / i.quantity END) AS last_price,
             g.times, g.last_date
      FROM items i
-     JOIN receipts r ON r.id = i.receipt_id
+     JOIN receipts r ON r.id = i.receipt_id AND r.deleted_at IS NULL
      JOIN (SELECT i2.item_key, COUNT(*) AS times, MAX(r2.date || printf('%010d', i2.id)) AS last_mark, MAX(r2.date) AS last_date
-           FROM items i2 JOIN receipts r2 ON r2.id = i2.receipt_id WHERE i2.total_price > 0 GROUP BY i2.item_key) g
+           FROM items i2 JOIN receipts r2 ON r2.id = i2.receipt_id WHERE i2.total_price > 0 AND r2.deleted_at IS NULL GROUP BY i2.item_key) g
        ON g.item_key = i.item_key AND (r.date || printf('%010d', i.id)) = g.last_mark
      ORDER BY g.times DESC, g.last_date DESC`,
   );
@@ -313,7 +454,7 @@ export async function knownItems(db: SQLiteDatabase): Promise<KnownItem[]> {
 
 export async function recentStores(db: SQLiteDatabase, n = 6): Promise<string[]> {
   const rows = await db.getAllAsync<{ store: string }>(
-    `SELECT store FROM receipts WHERE store IS NOT NULL AND TRIM(store) <> ''
+    `SELECT store FROM receipts WHERE deleted_at IS NULL AND store IS NOT NULL AND TRIM(store) <> ''
      GROUP BY LOWER(store) ORDER BY MAX(date) DESC, COUNT(*) DESC LIMIT ?`,
     [n],
   );

@@ -43,7 +43,13 @@
           }
         }
       ],
-      "expo-sharing"
+      "expo-sharing",
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "TillTrack uses the microphone so you can read receipts aloud."
+        }
+      ]
     ],
     "scheme": "tilltrack",
     "experiments": {

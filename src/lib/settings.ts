@@ -16,6 +16,8 @@ export interface Settings {
   monthlyBudget: number; // 0 = no budget
   vatRate: number; // percent, 5 in the UAE
   pricesIncludeVat: number; // 1 = shelf prices already include VAT (UAE norm), 0 = VAT added at the till
+  backupFolder: string; // folder chosen for the daily auto-backup ('' = off)
+  lastAutoBackup: string; // YYYY-MM-DD of the last auto-backup
   weekStartsOn: number; // 0 Sun, 1 Mon, 6 Sat
 }
 
@@ -31,6 +33,8 @@ export const DEFAULT_SETTINGS: Settings = {
   monthlyBudget: 0,
   vatRate: 5,
   pricesIncludeVat: 1,
+  backupFolder: '',
+  lastAutoBackup: '',
   weekStartsOn: 1,
 };
 

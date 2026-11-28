@@ -27,6 +27,7 @@ export function buildPrompt(currency: string, today: string): string {
 Return ONLY one JSON object, no markdown and no commentary, with this shape:
 {
   "store": string | null,
+  "receipt_no": string | null,
   "date": "YYYY-MM-DD" | null,
   "time": "HH:MM" | null,
   "currency": string,
@@ -53,6 +54,7 @@ Rules:
 - One entry per purchased product line. Do NOT list subtotal, VAT, total, change, cash given, loyalty points or card lines as items.
 - Write item names as clear, readable product names. Expand till abbreviations and keep the brand and pack size, e.g. "ALM FF MILK 1L" becomes "Almarai Full Fat Milk 1L". Use the same name every time for the same product.
 - For weighed goods, quantity is the weight, unit is "kg" and unit_price is the price per kg (e.g. 0.845 kg tomatoes at 4.95/kg). If the number of pieces is printed, put it in "pieces"; otherwise null.
+- "receipt_no" is the receipt, invoice, bill or transaction number printed on the receipt (digits and letters only), or null.
 - "tax" is the VAT amount printed on the receipt. Set "vat_included" to true when the item prices already include VAT (the receipt says "VAT incl.", "inclusive of VAT", or the item lines add up to the total). Set it to false only when VAT is added on top of the item lines.
 - If a discount belongs to one line, subtract it from that line's total_price. Put whole-receipt discounts in "discount" as a positive number.
 - total_price is what was paid for the line. unit_price is the price for one unit.
@@ -182,10 +184,17 @@ export function parseReceiptJson(
       note: null,
       source: 'scan',
       vat_included: vatIncluded,
+      receipt_no: cleanReceiptNo(raw.receipt_no),
       items,
     },
     warnings,
   };
+}
+
+export function cleanReceiptNo(v: unknown): string | null {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  const s = String(v).replace(/[^0-9A-Za-z\-\/]/g, '').slice(0, 40);
+  return s.length >= 3 ? s : null;
 }
 
 /** What we send to the AI: the text rows read on the phone (fast), or the photo (fallback). */
@@ -196,6 +205,8 @@ export type ReceiptInput =
 export interface ExtractOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** How many tries when the AI is busy (default 3 for Gemini, 2 for FreeLLMAPI). */
+  attempts?: number;
 }
 
 export function textMessage(input: Extract<ReceiptInput, { kind: 'text' }>): string {
@@ -287,7 +298,8 @@ async function extractViaFreeLLM(settings: Settings, input: ReceiptInput, opts: 
     ],
   });
   let res: Response | null = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxTries = opts.attempts ?? 2;
+  for (let attempt = 0; attempt < maxTries; attempt++) {
     res = await fetchWithTimeout(
       endpoint(settings.baseUrl, '/chat/completions'),
       { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.apiKey}` }, body },
@@ -295,7 +307,7 @@ async function extractViaFreeLLM(settings: Settings, input: ReceiptInput, opts: 
       'FreeLLMAPI',
       opts.signal,
     );
-    if (res.ok || ![429, 500, 502, 503].includes(res.status) || attempt === 1) break;
+    if (res.ok || ![429, 500, 502, 503].includes(res.status) || attempt === maxTries - 1) break;
     await sleep(2500);
   }
   if (!res || !res.ok) throw await readError(res!);
@@ -375,7 +387,8 @@ export async function extractViaGemini(
   // ever rejects the setting, the request is repeated without it.
   let useThinking = true;
   let res: Response | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const maxTries = opts.attempts ?? 3;
+  for (let attempt = 0; attempt < maxTries + 1; attempt++) {
     const generationConfig: Record<string, unknown> = { temperature: 0, responseMimeType: 'application/json' };
     if (useThinking) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
     res = await fetchWithTimeout(
@@ -401,7 +414,7 @@ export async function extractViaGemini(
         continue;
       }
     }
-    if ([429, 500, 503].includes(res.status) && attempt < 2) {
+    if ([429, 500, 503].includes(res.status) && attempt < maxTries - 1) {
       await sleep(attempt === 0 ? 2000 : 5000);
       continue;
     }

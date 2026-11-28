@@ -27,6 +27,8 @@ export default function RootLayout() {
           <Stack.Screen name="category/[name]" options={{ title: 'Category' }} />
           <Stack.Screen name="scan" options={{ title: 'Scan a receipt' }} />
           <Stack.Screen name="paste" options={{ title: 'Paste a receipt' }} />
+          <Stack.Screen name="voice" options={{ title: 'Read a receipt aloud' }} />
+          <Stack.Screen name="duplicates" options={{ title: 'Find duplicates' }} />
         </Stack>
       </SQLiteProvider>
       </KeyboardProvider>

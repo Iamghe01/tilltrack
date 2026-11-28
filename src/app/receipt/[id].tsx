@@ -1,4 +1,3 @@
-import { File } from 'expo-file-system';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -8,14 +7,18 @@ import { Button, Card, Field, Ionicons, Screen, SectionTitle, styles } from '../
 import { CATEGORIES, categoryColor } from '../../lib/categories';
 import {
   deleteReceipt,
-  findDuplicate,
+  receiptsNear,
   getReceipt,
   knownItems,
   recentStores,
   saveReceipt,
+  type AddMethod,
   type DraftReceipt,
   type KnownItem,
+  type Receipt,
+  type ReceiptItem,
 } from '../../lib/db';
+import { bestDuplicate, type DupMatch } from '../../lib/duplicates';
 import { takePendingDraft } from '../../lib/draft';
 import { money, prettyDate } from '../../lib/format';
 import { guessCategory } from '../../lib/guessCategory';
@@ -102,6 +105,8 @@ export default function ReceiptScreen() {
   const [vatRate, setVatRate] = useState(5);
   const [discount, setDiscount] = useState('');
   const [note, setNote] = useState('');
+  const [receiptNo, setReceiptNo] = useState('');
+  const [dup, setDup] = useState<{ match: DupMatch<Receipt & { items: ReceiptItem[] }>; draft: DraftReceipt } | null>(null);
   const [items, setItems] = useState<EditItem[]>([]);
   const [open, setOpen] = useState<number | null>(null);
   const [catFor, setCatFor] = useState<number | null>(null);
@@ -149,7 +154,7 @@ export default function ReceiptScreen() {
         }
       } else {
         const r = await getReceipt(db, Number(id));
-        if (r) d = { ...r.receipt, vat_included: r.receipt.vat_included !== 0, items: r.items };
+        if (r) d = { ...r.receipt, vat_included: r.receipt.vat_included !== 0, method: (r.receipt.method ?? undefined) as AddMethod | undefined, items: r.items };
       }
       if (!d) {
         setLoaded(true);
@@ -161,6 +166,7 @@ export default function ReceiptScreen() {
       setPayment(d.payment_method ?? '');
       setDiscount(toStr(d.discount));
       setNote(d.note ?? '');
+      setReceiptNo(d.receipt_no ?? '');
       if (d.discount || d.note || d.payment_method) setShowMore(true);
       setLoaded(true);
 
@@ -379,6 +385,8 @@ export default function ReceiptScreen() {
       note: note.trim() || null,
       source: base?.source ?? 'manual',
       vat_included: vatIncluded,
+      receipt_no: receiptNo.trim() || null,
+      method: base?.method,
       items: lines.map((i) => ({
         name: i.name.trim(),
         category: i.category,
@@ -390,45 +398,43 @@ export default function ReceiptScreen() {
       })),
     };
 
-    const doSave = async () => {
-      setSaving(true);
-      try {
-        await saveReceipt(db, draft, isNew ? undefined : Number(id));
-        router.back();
-      } catch (e) {
-        Alert.alert("Couldn't save", (e as Error).message);
-      } finally {
-        setSaving(false);
-      }
-    };
-
     if (isNew) {
-      const dup = await findDuplicate(db, draft);
-      if (dup) {
-        return Alert.alert('Already saved?', 'A receipt from the same store, date and total is already saved.', [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Save anyway', onPress: doSave },
-        ]);
+      // Probably saved already? Compare with receipts a couple of days either side.
+      const near = await receiptsNear(db, draft.date, 2);
+      const match = bestDuplicate(
+        { store: draft.store, date: draft.date, time: draft.time, total: draft.total, receipt_no: draft.receipt_no, items: draft.items },
+        near,
+      );
+      if (match) {
+        setDup({ match, draft });
+        return;
       }
     }
-    doSave();
+    doSave(draft);
+  }
+
+  async function doSave(draft: DraftReceipt, replaceId?: number) {
+    setSaving(true);
+    try {
+      if (replaceId) await deleteReceipt(db, replaceId, 'replaced'); // the old one stays in Recently deleted
+      await saveReceipt(db, draft, isNew ? undefined : Number(id));
+      setDup(null);
+      router.back();
+    } catch (e) {
+      Alert.alert("Couldn't save", (e as Error).message);
+    } finally {
+      setSaving(false);
+    }
   }
 
   function onDelete() {
-    Alert.alert('Delete this receipt?', 'Its items will be removed from your stats.', [
+    Alert.alert('Delete this receipt?', 'It moves to Recently deleted (Receipts → History) for 30 days, so you can restore it.', [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete',
         style: 'destructive',
         onPress: async () => {
           await deleteReceipt(db, Number(id));
-          if (base?.image_uri) {
-            try {
-              new File(base.image_uri).delete();
-            } catch {
-              /* photo already gone */
-            }
-          }
           router.back();
         },
       },
@@ -791,6 +797,7 @@ export default function ReceiptScreen() {
                 <Field label="Payment" value={payment} onChangeText={setPayment} placeholder="cash, card…" style={{ flex: 1 }} />
                 <Field label="Currency" value={currency} onChangeText={setCurrency} autoCapitalize="characters" style={{ flex: 1 }} />
               </View>
+              <Field label="Receipt / invoice number" value={receiptNo} onChangeText={setReceiptNo} placeholder="Helps spot duplicates" autoCapitalize="characters" />
               <Field label="Note" value={note} onChangeText={setNote} placeholder="Optional" />
             </View>
           ) : null}
@@ -799,6 +806,20 @@ export default function ReceiptScreen() {
         <Button title={isNew ? 'Save' : 'Save changes'} icon="checkmark" onPress={onSave} loading={saving} style={{ marginTop: 8 }} />
         {!isNew ? <Button title="Delete receipt" icon="trash-outline" kind="danger" onPress={onDelete} style={{ marginTop: 10 }} /> : null}
       </Screen>
+
+      <DuplicateSheet
+        state={dup}
+        currency={currency}
+        saving={saving}
+        onClose={() => setDup(null)}
+        onOpenSaved={() => {
+          const savedId = dup?.match.receipt.id;
+          setDup(null);
+          if (savedId) router.replace({ pathname: '/receipt/[id]', params: { id: String(savedId) } });
+        }}
+        onReplace={() => dup && doSave(dup.draft, dup.match.receipt.id)}
+        onSaveAnyway={() => dup && doSave(dup.draft)}
+      />
 
       <CalendarSheet
         visible={showCal}
@@ -974,5 +995,63 @@ function MiniField({ label, value, onChange, bold }: { label: string; value: str
         style={[styles.input, { paddingHorizontal: 8, paddingVertical: 8, fontSize: 15 }, bold && { fontWeight: '800' }]}
       />
     </View>
+  );
+}
+
+function DuplicateSheet({
+  state,
+  currency,
+  saving,
+  onClose,
+  onOpenSaved,
+  onReplace,
+  onSaveAnyway,
+}: {
+  state: { match: DupMatch<Receipt & { items: ReceiptItem[] }>; draft: DraftReceipt } | null;
+  currency: string;
+  saving: boolean;
+  onClose: () => void;
+  onOpenSaved: () => void;
+  onReplace: () => void;
+  onSaveAnyway: () => void;
+}) {
+  if (!state) return null;
+  const { match, draft } = state;
+  const saved = match.receipt;
+  const sure = match.score >= 1;
+  const col = (title: string, r: { store: string | null; date: string; total: number; receipt_no?: string | null; items: { name: string; total_price: number }[] }, accent: boolean) => (
+    <View style={{ flex: 1, backgroundColor: accent ? theme.accentSoft : theme.card, borderRadius: 12, padding: 10, borderWidth: 1, borderColor: theme.border }}>
+      <Text style={[styles.hint, { marginTop: 0, fontWeight: '700' }]}>{title}</Text>
+      <Text style={[styles.body, { fontWeight: '800' }]} numberOfLines={1}>{r.store || 'Unknown store'}</Text>
+      <Text style={styles.hint}>{prettyDate(r.date)}</Text>
+      <Text style={{ fontSize: 18, fontWeight: '800', color: theme.ink, marginTop: 4 }}>{money(r.total, currency)}</Text>
+      <Text style={styles.hint}>{r.items.length} items{r.receipt_no ? ` · #${r.receipt_no}` : ''}</Text>
+      {r.items.slice(0, 4).map((it, i) => (
+        <Text key={i} style={[styles.hint, { marginTop: 2 }]} numberOfLines={1}>
+          {it.name} · {it.total_price.toFixed(2)}
+        </Text>
+      ))}
+      {r.items.length > 4 ? <Text style={styles.hint}>+ {r.items.length - 4} more</Text> : null}
+    </View>
+  );
+  return (
+    <Modal visible transparent animationType="slide" onRequestClose={onClose}>
+      <Pressable style={{ flex: 1, backgroundColor: '#0006' }} onPress={onClose} />
+      <View style={{ backgroundColor: theme.bg, borderTopLeftRadius: 22, borderTopRightRadius: 22, padding: 16, paddingBottom: 28 }}>
+        <View style={[styles.row, { gap: 8 }]}>
+          <Ionicons name="copy-outline" size={22} color={theme.accent} />
+          <Text style={[styles.section, { flex: 1 }]}>{sure ? 'This receipt is already saved' : 'Saved already?'}</Text>
+        </View>
+        <Text style={[styles.muted, { marginTop: 4, marginBottom: 10 }]}>Looks the same: {match.reasons.join(', ')}.</Text>
+        <View style={[styles.row, { gap: 8, alignItems: 'stretch' }]}>
+          {col('ALREADY SAVED', saved, false)}
+          {col('NEW', draft, true)}
+        </View>
+        <Button title="Open the saved one" icon="open-outline" kind="secondary" onPress={onOpenSaved} style={{ marginTop: 14 }} />
+        <Button title="Replace it with the new one" icon="swap-horizontal" kind="secondary" onPress={onReplace} loading={saving} style={{ marginTop: 8 }} />
+        <Button title="Save anyway (I bought it twice)" icon="add" kind="ghost" onPress={onSaveAnyway} />
+        <Text style={[styles.hint, { textAlign: 'center' }]}>A replaced receipt goes to Recently deleted for 30 days.</Text>
+      </View>
+    </Modal>
   );
 }

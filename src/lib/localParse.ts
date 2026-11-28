@@ -59,6 +59,14 @@ function valid(y: number, m: number, d: number, today: string): string | null {
   return iso <= today ? iso : null;
 }
 
+export function findReceiptNo(rows: string[]): string | null {
+  for (const r of rows) {
+    const m = r.match(/\b(?:invoice|inv|receipt|rcpt|bill|trans(?:action)?|txn|ref)\s*(?:no\.?|number|#|:)?\s*[:#]?\s*([A-Z0-9][A-Z0-9\-\/]{3,})/i);
+    if (m && /\d/.test(m[1])) return m[1];
+  }
+  return null;
+}
+
 function findTime(rows: string[]): string | null {
   for (const r of rows) {
     const m = r.match(/\b([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?\s*(AM|PM)?\b/i);
@@ -246,6 +254,7 @@ export function parseRowsLocally(
       note: null,
       source: 'scan',
       vat_included: vatIncluded,
+      receipt_no: findReceiptNo(rows),
       items,
     },
     warnings,

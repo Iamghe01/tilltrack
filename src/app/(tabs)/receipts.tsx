@@ -2,7 +2,9 @@ import { router, useFocusEffect } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useCallback, useMemo, useState } from 'react';
 import { Image, Text, TextInput, View } from 'react-native';
-import { Button, Card, Empty, H1, Ionicons, Screen, SectionTitle, styles } from '../../components/ui';
+import { HistoryView } from '../../components/HistoryView';
+import { Button, Card, Empty, H1, Ionicons, Screen, SectionTitle, Segmented, styles } from '../../components/ui';
+import { loadSettings } from '../../lib/settings';
 import { listReceipts, type Receipt } from '../../lib/db';
 import { money, shortDate } from '../../lib/format';
 import { parseISODate } from '../../lib/stats';
@@ -14,10 +16,13 @@ export default function Receipts() {
   const db = useSQLiteContext();
   const [rows, setRows] = useState<(Receipt & { item_count: number })[]>([]);
   const [q, setQ] = useState('');
+  const [view, setView] = useState<'list' | 'history'>('list');
+  const [currency, setCurrency] = useState('AED');
 
   useFocusEffect(
     useCallback(() => {
       listReceipts(db).then(setRows);
+      loadSettings(db).then((x) => setCurrency(x.currency));
     }, [db]),
   );
 
@@ -36,10 +41,35 @@ export default function Receipts() {
     return [...map.values()];
   }, [rows, q]);
 
+  const switcher = (
+    <View style={{ marginBottom: 12 }}>
+      <Segmented
+        value={view}
+        onChange={setView}
+        options={[
+          { value: 'list', label: 'Receipts' },
+          { value: 'history', label: 'History' },
+        ]}
+      />
+    </View>
+  );
+
+  if (view === 'history') {
+    return (
+      <Screen>
+        <H1 sub="Everything added, edited or deleted">Receipts</H1>
+        {switcher}
+        <HistoryView currency={currency} />
+        <View style={{ height: 70 }} />
+      </Screen>
+    );
+  }
+
   if (!rows.length) {
     return (
       <Screen>
         <H1>Receipts</H1>
+        {switcher}
         <Empty
           icon="receipt-outline"
           title="No receipts yet"
@@ -53,6 +83,7 @@ export default function Receipts() {
   return (
     <Screen>
       <H1 sub={`${rows.length} saved`}>Receipts</H1>
+      {switcher}
       <View style={[styles.input, styles.row, { gap: 8, paddingVertical: 4 }]}>
         <Ionicons name="search" size={18} color={theme.inkFaint} />
         <TextInput value={q} onChangeText={setQ} placeholder="Search by store or date" placeholderTextColor={theme.inkFaint} style={{ flex: 1, color: theme.ink, paddingVertical: 8 }} />

@@ -1,5 +1,6 @@
 import { File, Paths } from 'expo-file-system';
-import { useFocusEffect } from 'expo-router';
+import * as DocumentPicker from 'expo-document-picker';
+import { router, useFocusEffect } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -9,6 +10,7 @@ import { AiError, testConnection } from '../../lib/ai';
 import { clearAll, countSampleReceipts, exportCsv, loadSampleData, recentScans, removeSampleData, type ScanLogEntry } from '../../lib/db';
 import { buildSampleReceipts, SAMPLE_NOTE } from '../../lib/sample';
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type Settings } from '../../lib/settings';
+import { backupToFolder, chooseBackupFolder, parseBackup, restoreBackup, writeBackupToCache } from '../../lib/backup';
 import { theme } from '../../lib/theme';
 
 const MODE_LABEL: Record<string, string> = {
@@ -92,6 +94,57 @@ export default function SettingsScreen() {
       setStatus({ ok: false, text: err.hint ? `${err.message} ${err.hint}` : err.message });
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function onBackupNow() {
+    const { file, backup } = await writeBackupToCache(db);
+    if (await Sharing.isAvailableAsync()) {
+      await Sharing.shareAsync(file.uri, { mimeType: 'application/json', dialogTitle: `Save backup (${backup.counts.receipts} receipts)` });
+    } else Alert.alert('Backup saved', file.uri);
+  }
+
+  async function onRestore() {
+    const pick = await DocumentPicker.getDocumentAsync({ type: ['application/json', 'text/plain', '*/*'], copyToCacheDirectory: true });
+    if (pick.canceled || !pick.assets?.[0]) return;
+    try {
+      const data = parseBackup(await new File(pick.assets[0].uri).text());
+      Alert.alert(
+        'Restore this backup?',
+        `${data.counts.receipts} receipts from ${data.created_at.slice(0, 10)}. Everything in the app now will be replaced. Your AI key stays as it is.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Restore',
+            style: 'destructive',
+            onPress: async () => {
+              await restoreBackup(db, data);
+              Alert.alert('Restored', `${data.counts.receipts} receipts are back.`);
+              loadSettings(db).then(setS);
+            },
+          },
+        ],
+      );
+    } catch (e) {
+      Alert.alert("Couldn't restore", (e as Error).message);
+    }
+  }
+
+  async function onPickFolder() {
+    const uri = await chooseBackupFolder();
+    if (!uri) return;
+    const next = { ...current(), backupFolder: uri, lastAutoBackup: '' };
+    setS(next);
+    await saveSettings(db, next);
+    try {
+      await backupToFolder(db, uri);
+      const today = new Date();
+      const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      await saveSettings(db, { ...next, lastAutoBackup: iso });
+      setS({ ...next, lastAutoBackup: iso });
+      Alert.alert('Auto-backup is on', 'A backup was saved there now, and a new one will be saved each day you open TillTrack. The last 7 are kept.');
+    } catch (e) {
+      Alert.alert("Couldn't write to that folder", `${(e as Error).message}. Try another folder, such as Downloads or Documents.`);
     }
   }
 
@@ -292,6 +345,44 @@ export default function SettingsScreen() {
           </Card>
         </>
       ) : null}
+
+      <SectionTitle>Backup</SectionTitle>
+      <Card>
+        <Text style={[styles.muted, { marginBottom: 10 }]}>
+          Uninstalling the app deletes its data. Keep a backup so you can restore after reinstalling. Updating the app (installing a new APK over it) keeps your data.
+        </Text>
+        <Button title="Back up now" icon="cloud-upload-outline" onPress={onBackupNow} />
+        <Text style={styles.hint}>Saves one small file (no photos, no AI keys). Choose Google Drive or Files to keep it.</Text>
+        <Button title="Restore from a backup" icon="cloud-download-outline" kind="secondary" onPress={onRestore} style={{ marginTop: 10 }} />
+        <View style={{ borderTopWidth: 1, borderTopColor: theme.border, marginTop: 14, paddingTop: 12 }}>
+          <Text style={[styles.body, { fontWeight: '700' }]}>Daily auto-backup</Text>
+          <Text style={styles.hint}>
+            {s.backupFolder
+              ? `On. ${s.lastAutoBackup ? `Last backup ${s.lastAutoBackup}.` : 'First backup when you next open the app.'} The newest 7 are kept.`
+              : 'Off. Pick a folder (for example Documents or Downloads) and TillTrack saves a backup there each day.'}
+          </Text>
+          <View style={[styles.row, { gap: 8, marginTop: 8 }]}>
+            <Button title={s.backupFolder ? 'Change folder' : 'Choose folder'} icon="folder-open-outline" kind="secondary" onPress={onPickFolder} style={{ flex: 1 }} />
+            {s.backupFolder ? (
+              <Button
+                title="Turn off"
+                kind="ghost"
+                onPress={() => {
+                  const next = { ...current(), backupFolder: '', lastAutoBackup: '' };
+                  setS(next);
+                  saveSettings(db, next);
+                }}
+              />
+            ) : null}
+          </View>
+        </View>
+      </Card>
+
+      <SectionTitle>Tidy up</SectionTitle>
+      <Card>
+        <Button title="Find duplicates" icon="copy-outline" kind="secondary" onPress={() => router.push('/duplicates')} />
+        <Text style={styles.hint}>Checks every saved receipt for ones saved twice.</Text>
+      </Card>
 
       <SectionTitle>Your data</SectionTitle>
       <Card>

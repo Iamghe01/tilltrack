@@ -1,6 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Tabs } from 'expo-router/tabs';
-import type { ComponentProps } from 'react';
+import { useSQLiteContext } from 'expo-sqlite';
+import { useEffect, type ComponentProps } from 'react';
+import { autoBackupIfDue } from '../../lib/backup';
 import type { ColorValue } from 'react-native';
 import { View } from 'react-native';
 import { AddButton } from '../../components/AddButton';
@@ -16,6 +18,10 @@ const tab = (title: string, icon: Icon, activeIcon: Icon) => ({
 });
 
 export default function TabsLayout() {
+  const db = useSQLiteContext();
+  useEffect(() => {
+    autoBackupIfDue(db); // once a day, if a backup folder is set
+  }, [db]);
   return (
     <View style={{ flex: 1 }}>
     <Tabs

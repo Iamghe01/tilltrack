@@ -10,7 +10,10 @@ import { AiError, hasAiKey } from '../lib/ai';
 import { setPendingDraft } from '../lib/draft';
 import { docScannerAvailable, scanDocument } from '../lib/ocr';
 import { startManual } from '../lib/startManual';
-import { runScan, type ScanStage } from '../lib/scanPipeline';
+import * as Clipboard from 'expo-clipboard';
+import { setPasteText } from '../lib/pasteBox';
+import { getScanReport, runScan, ScanFailed, type ScanStage } from '../lib/scanPipeline';
+import { parseRowsLocally } from '../lib/localParse';
 import { loadSettings } from '../lib/settings';
 import { theme } from '../lib/theme';
 
@@ -41,7 +44,10 @@ export default function Scan() {
   const db = useSQLiteContext();
   const [step, setStep] = useState<Step>('idle');
   const [preview, setPreview] = useState<string | null>(null);
-  const [error, setError] = useState<{ message: string; hint?: string } | null>(null);
+  const [error, setError] = useState<{ message: string; hint?: string; rows?: string[] } | null>(null);
+  const [copied, setCopied] = useState(false);
+  // What the phone read, kept so "Show what was read" can skip waiting for the AI.
+  const phone = useRef<{ rows: string[]; local: ReturnType<typeof parseRowsLocally> | null; image: string } | null>(null);
   const [lastPick, setLastPick] = useState<string | null>(null);
   const [needsKey, setNeedsKey] = useState(false);
   const [elapsed, setElapsed] = useState(0);
@@ -72,7 +78,10 @@ export default function Scan() {
       setStep('preparing');
       const settings = await loadSettings(db);
       const img = await prepareImage(uri);
-      const res = await runScan(db, settings, { ...img, pages: pages?.length ? pages : [img.uri] }, setStep, ctrl.signal);
+      phone.current = null;
+      const res = await runScan(db, settings, { ...img, pages: pages?.length ? pages : [img.uri] }, setStep, ctrl.signal, (rows, local) => {
+        phone.current = { rows, local, image: img.uri };
+      });
       if (ctrl.signal.aborted) return;
       res.draft.image_uri = img.uri;
       res.background?.then((b) => {
@@ -85,9 +94,31 @@ export default function Scan() {
     } catch (e) {
       if (ctrl.signal.aborted) return;
       const err = e instanceof AiError ? e : new AiError((e as Error).message || 'Something went wrong.');
-      setError({ message: err.message, hint: err.hint });
+      setError({ message: err.message, hint: err.hint, rows: e instanceof ScanFailed ? e.rows : undefined });
+      setCopied(false);
       setStep('error');
     }
+  }
+
+  /** Stop waiting for the AI and open what the phone read. */
+  function skipAi() {
+    const p = phone.current;
+    abort.current?.abort();
+    setStep('idle');
+    setPreview(null);
+    if (p?.local?.draft.items.length) {
+      p.local.draft.image_uri = p.image;
+      setPendingDraft(p.local.draft, p.local.warnings, 'Read on your phone (AI skipped)');
+      router.push({ pathname: '/receipt/[id]', params: { id: 'new' } });
+    } else if (p?.rows.length) {
+      setPasteText(p.rows.join('\n'));
+      router.push('/paste');
+    }
+  }
+
+  async function copyReport() {
+    await Clipboard.setStringAsync(getScanReport());
+    setCopied(true);
   }
 
   function cancel() {
@@ -153,6 +184,9 @@ export default function Scan() {
               <Text style={[styles.body, { fontWeight: '700', marginTop: 10 }]}>{STAGE_TEXT[step as ScanStage][0]}</Text>
               <Text style={[styles.hint, { textAlign: 'center' }]}>{STAGE_TEXT[step as ScanStage][1]}</Text>
               <Text style={[styles.muted, { marginTop: 6, fontVariant: ['tabular-nums'] }]}>{elapsed} s</Text>
+              {(step === 'ai' || step === 'photo-ai') && elapsed >= 4 && phone.current?.rows.length ? (
+                <Button title="Show what was read" icon="flash-outline" kind="secondary" onPress={skipAi} style={{ marginTop: 10 }} />
+              ) : null}
               <Button title="Cancel" kind="ghost" onPress={cancel} style={{ marginTop: 4 }} />
             </View>
           ) : (
@@ -164,7 +198,21 @@ export default function Scan() {
                 {lastPick ? <Button title="Try again" icon="refresh" onPress={() => process(lastPick)} /> : null}
                 <Button title="Cancel" kind="secondary" onPress={cancel} />
               </View>
+              {error?.rows?.length ? (
+                <Button
+                  title="Fix the text it read"
+                  icon="document-text-outline"
+                  kind="secondary"
+                  onPress={() => {
+                    setPasteText(error.rows!.join('\n'));
+                    cancel();
+                    router.push('/paste');
+                  }}
+                  style={{ marginTop: 10, alignSelf: 'stretch' }}
+                />
+              ) : null}
               <Button title="Type it in instead" icon="create-outline" kind="ghost" onPress={() => { cancel(); manual(); }} style={{ marginTop: 6 }} />
+              <Button title={copied ? 'Scan report copied ✓' : 'Copy scan report (to send for help)'} icon="bug-outline" kind="ghost" onPress={copyReport} />
             </View>
           )}
         </Card>

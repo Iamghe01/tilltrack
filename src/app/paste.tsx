@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Alert, Text, TextInput, View } from 'react-native';
 import { Button, Card, Ionicons, Screen, SectionTitle, styles } from '../components/ui';
 import { setPendingDraft } from '../lib/draft';
+import { takePasteText } from '../lib/pasteBox';
 import { interpretPaste, promptForOtherApp } from '../lib/pasteImport';
 import { runTextImport } from '../lib/scanPipeline';
 import { loadSettings } from '../lib/settings';
@@ -12,7 +13,7 @@ import { theme } from '../lib/theme';
 
 export default function Paste() {
   const db = useSQLiteContext();
-  const [text, setText] = useState('');
+  const [text, setText] = useState(() => takePasteText() ?? '');
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -35,7 +36,7 @@ export default function Paste() {
     setBusy(true);
     try {
       if (r.kind === 'ready') {
-        setPendingDraft(r.draft, r.warnings, 'Imported from your AI app');
+        setPendingDraft({ ...r.draft, method: 'ai-app' }, r.warnings, 'Imported from your AI app');
       } else {
         const res = await runTextImport(db, settings, r.rows);
         if (!res.draft.items.length && !res.background) {
